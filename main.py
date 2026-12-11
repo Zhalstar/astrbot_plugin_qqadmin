@@ -1,9 +1,15 @@
 import asyncio
+import copy
 import re
+from typing import Any
 
-from astrbot.api.event import filter
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.core import AstrBotConfig
+from astrbot.core.agent.tool import ToolSet
+from astrbot.core.platform.message_type import MessageType
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
 )
@@ -29,6 +35,67 @@ from .permission import (
 )
 from .utils import parse_bool
 from .web import QQAdminWebController
+
+_QQ_GROUP_LLM_TOOL_NAMES = frozenset({"qq_group_moderation", "qq_group_assets"})
+
+_MODERATION_ACTION_SPECS: dict[str, tuple[str, PermLevel, bool]] = {
+    # action: (perm_key, bot_perm, force_auth)
+    "ban": ("set_group_ban", PermLevel.ADMIN, False),
+    "whole_ban": ("whole_ban", PermLevel.ADMIN, False),
+    "set_card": ("set_group_card", PermLevel.ADMIN, False),
+    "set_title": ("set_group_special_title", PermLevel.OWNER, False),
+    "kick": ("set_group_kick", PermLevel.ADMIN, True),
+    "block": ("set_group_block", PermLevel.ADMIN, True),
+}
+
+_ASSETS_ACTION_SPECS: dict[str, tuple[str, PermLevel]] = {
+    # action: (perm_key, bot_perm)
+    "set_essence": ("essence", PermLevel.ADMIN),
+    "list_essence": ("get_essence_msg_list", PermLevel.ADMIN),
+    "set_group_name": ("set_group_name", PermLevel.ADMIN),
+    "set_group_portrait": ("set_group_portrait", PermLevel.ADMIN),
+    "send_notice": ("send_group_notice", PermLevel.ADMIN),
+    "get_notice": ("get_group_notice", PermLevel.MEMBER),
+    "upload_file": ("upload_group_file", PermLevel.MEMBER),
+    "delete_file": ("delete_group_file", PermLevel.ADMIN),
+    "view_file": ("view_group_file", PermLevel.MEMBER),
+}
+
+
+def _parse_int_param(
+    value: Any,
+    param_name: str,
+    *,
+    required: bool,
+    missing_message: str = "",
+) -> tuple[int | None, str | None]:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if required:
+            return None, missing_message or f"缺少必要参数 {param_name}"
+        return None, None
+    if isinstance(value, bool):
+        return None, f"参数 {param_name} 必须为整数"
+    if isinstance(value, int):
+        return value, None
+    if isinstance(value, float):
+        if value.is_integer():
+            return int(value), None
+        return None, f"参数 {param_name} 必须为整数"
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.lstrip("-").isdigit() and raw != "-":
+            return int(raw), None
+        return None, f"参数 {param_name} 必须为整数"
+    return None, f"参数 {param_name} 必须为整数"
+
+
+def _coerce_bool_param(value: Any, *, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        parsed = parse_bool(value, default=default)
+        return default if parsed is None else parsed
+    return bool(value)
 
 
 class QQAdminPlugin(Star):
@@ -474,318 +541,240 @@ class QQAdminPlugin(Star):
         if result := await self.file.view_group_file(event, path):
             yield event.plain_result(result)
 
+    @staticmethod
+    def _is_private_chat_event(event: AstrMessageEvent) -> bool:
+        detection_failed = False
+        get_message_type = getattr(event, "get_message_type", None)
+        if callable(get_message_type):
+            try:
+                msg_type = get_message_type()
+                if msg_type == MessageType.FRIEND_MESSAGE:
+                    return True
+                if msg_type == MessageType.GROUP_MESSAGE:
+                    return False
+            except Exception as exc:
+                detection_failed = True
+                logger.warning("检测消息类型失败: %s", exc)
+        is_private_chat = getattr(event, "is_private_chat", None)
+        if callable(is_private_chat):
+            try:
+                return bool(is_private_chat())
+            except Exception as exc:
+                detection_failed = True
+                logger.warning("检测私聊状态失败: %s", exc)
+        message_obj = getattr(event, "message_obj", None)
+        if getattr(message_obj, "group_id", None):
+            return False
+        if detection_failed:
+            logger.warning("无法确认事件是否为群聊，按非群聊处理以隐藏群管 LLM 工具")
+            return True
+        return False
+
+    @filter.on_llm_request()
+    async def hide_group_tools_in_private_chat(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ) -> None:
+        """在私聊窗口静态隐藏群管 LLM 工具，且不修改全局共享工具注册表。"""
+        if not self._is_private_chat_event(event):
+            return
+        func_tool = getattr(req, "func_tool", None)
+        if func_tool is None:
+            return
+        if isinstance(func_tool, ToolSet):
+            filtered = [
+                tool
+                for tool in func_tool.tools
+                if getattr(tool, "name", None) not in _QQ_GROUP_LLM_TOOL_NAMES
+            ]
+            if len(filtered) != len(func_tool.tools):
+                req.func_tool = ToolSet(tools=filtered)
+            return
+        tools = getattr(func_tool, "tools", None)
+        if isinstance(tools, list):
+            filtered = [
+                tool
+                for tool in tools
+                if getattr(tool, "name", None) not in _QQ_GROUP_LLM_TOOL_NAMES
+            ]
+            if len(filtered) != len(tools):
+                cloned = copy.copy(func_tool)
+                cloned.tools = filtered
+                req.func_tool = cloned
+            return
+        func_list = getattr(func_tool, "func_list", None)
+        if isinstance(func_list, list):
+            filtered = [
+                tool
+                for tool in func_list
+                if getattr(tool, "name", None) not in _QQ_GROUP_LLM_TOOL_NAMES
+            ]
+            if len(filtered) != len(func_list):
+                cloned = copy.copy(func_tool)
+                cloned.func_list = filtered
+                req.func_tool = cloned
+
     @filter.llm_tool()
-    async def llm_set_group_ban(
+    async def qq_group_moderation(
         self,
         event: AiocqhttpMessageEvent,
-        user_id: int,
+        action: str,
+        target_id: int | None = None,
         duration: int | None = None,
-        need_auth: bool = True,
-    ):
-        """
-        在群聊中禁言某用户，被禁言的用户在禁言期间将无法发送消息。
-        Args:
-            user_id(number): 要禁言的用户QQ
-            duration(number): 禁言持续时间（秒），不填或留空则使用群配置的随机禁言时长，填0表示取消禁言，范围为0~86400
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True
-        """
-        if need_auth:
-            if error := await perm_manager.llm_perm_block(
-                event,
-                perm_key="set_group_ban",
-                bot_perm=PermLevel.ADMIN,
-            ):
-                return error
-        return await self.normal.set_group_ban(
-            event, ban_time=duration, target_id=user_id
-        )
-
-    @filter.llm_tool()
-    async def llm_set_group_card(
-        self,
-        event: AiocqhttpMessageEvent,
-        target_id: int,
-        target_card: str,
-        need_auth: bool = True,
-    ):
-        """
-        给群聊中某用户设置群昵称。
-        Args:
-            target_id(number): 要设置群昵称的用户的QQ
-            target_card(string): 要设置的群昵称
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True
-        """
-        if need_auth:
-            if error := await perm_manager.llm_perm_block(
-                event,
-                perm_key="set_group_card",
-                bot_perm=PermLevel.ADMIN,
-            ):
-                return error
-        return await self.normal.set_group_card(
-            event, target_id=target_id, target_card=target_card
-        )
-
-    @filter.llm_tool()
-    async def llm_set_group_special_title(
-        self,
-        event: AiocqhttpMessageEvent,
-        target_id: int,
-        special_title: str,
-        need_auth: bool = True,
-    ):
-        """
-        给群聊中某用户设置专属头衔。
-        Args:
-            target_id(number): 要设置头衔的用户的QQ
-            special_title(string): 要设置的新头衔
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True
-        """
-        if need_auth:
-            if error := await perm_manager.llm_perm_block(
-                event,
-                perm_key="set_group_special_title",
-                bot_perm=PermLevel.OWNER,
-            ):
-                return error
-        return await self.normal.set_group_special_title(
-            event, target_id=target_id, special_title=special_title
-        )
-
-    @filter.llm_tool()
-    async def llm_set_group_whole_ban(
-        self,
-        event: AiocqhttpMessageEvent,
+        target_card: str | None = None,
+        special_title: str | None = None,
         enable: bool = True,
         need_auth: bool = True,
     ):
         """
-        开启或关闭群全员禁言。
+        QQ群成员管理与禁言工具。仅适用于QQ群聊，支持禁言/解禁、全员禁言、修改群昵称、设置专属头衔、踢人、拉黑。
+        其中 kick 和 block 为危险操作，无论 need_auth 取值如何都会强制鉴权。
         Args:
-            enable(boolean): 是否开启全员禁言。
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True。
+            action(string): 操作类型，可选值：ban（禁言/解禁，需 target_id，可选 duration）、whole_ban（开启/关闭全员禁言，用 enable）、set_card（修改群昵称，需 target_id 与 target_card）、set_title（设置专属头衔，需 target_id 与 special_title）、kick（踢出群聊，需 target_id，强制鉴权）、block（踢出并拉黑，需 target_id，强制鉴权）。
+            target_id(number): 目标用户QQ号（ban、set_card、set_title、kick、block 必填）。
+            duration(number): 禁言持续时间（秒），仅 ban 使用；不填则使用群配置的随机禁言时长，填0表示取消禁言，范围0~86400。
+            target_card(string): 要设置的群昵称，仅 set_card 使用；显式传入空字符串 "" 表示清除群昵称。
+            special_title(string): 要设置的专属头衔，仅 set_title 使用；显式传入空字符串 "" 表示清除头衔。
+            enable(boolean): 是否开启，仅 whole_ban 使用，默认 True。
+            need_auth(boolean): 是否进行鉴权，机器人自行发起操作填 False，当前用户发起操作填 True（kick/block 始终强制鉴权）。
         """
-        if need_auth:
+        normalized_action = (action or "").strip().lower()
+        spec = _MODERATION_ACTION_SPECS.get(normalized_action)
+        if spec is None:
+            supported = ", ".join(_MODERATION_ACTION_SPECS)
+            return f"不支持的操作 action: {action!r}，可选值：{supported}"
+
+        perm_key, bot_perm, force_auth = spec
+        should_auth = force_auth or _coerce_bool_param(need_auth, default=True)
+        if should_auth:
             if error := await perm_manager.llm_perm_block(
-                event, perm_key="whole_ban", bot_perm=PermLevel.ADMIN
+                event,
+                perm_key=perm_key,
+                bot_perm=bot_perm,
             ):
                 return error
-        return await self.normal.set_group_whole_ban(event, enable)
 
-    @filter.llm_tool()
-    async def llm_set_group_kick(
-        self,
-        event: AiocqhttpMessageEvent,
-        target_id: int,
-    ):
-        """
-        将指定用户踢出当前群聊(危险操作，本工具已强制鉴权)。
-        Args:
-            target_id(number): 要踢出的用户QQ。
-        """
-        if error := await perm_manager.llm_perm_block(
-            event, perm_key="set_group_kick", bot_perm=PermLevel.ADMIN
-        ):
-            return error
-        return await self.normal.set_group_kick(event, target_id=target_id)
+        if normalized_action == "whole_ban":
+            return await self.normal.set_group_whole_ban(
+                event, _coerce_bool_param(enable, default=True)
+            )
 
-    @filter.llm_tool()
-    async def llm_set_group_block(
-        self,
-        event: AiocqhttpMessageEvent,
-        target_id: int,
-    ):
-        """
-        将指定用户踢出当前群聊并加入群黑名单(危险操作，本工具已强制鉴权)。
-        Args:
-            target_id(number): 要踢出并拉黑的用户QQ。
-        """
-        if error := await perm_manager.llm_perm_block(
-            event, perm_key="set_group_block", bot_perm=PermLevel.ADMIN
-        ):
-            return error
-        return await self.normal.set_group_block(event, target_id=target_id)
-
-    @filter.llm_tool()
-    async def llm_set_essence_msg(
-        self,
-        event: AiocqhttpMessageEvent,
-        message_id: int,
-        enable: bool = True,
-        need_auth: bool = True,
-    ):
-        """
-        设置或取消指定消息的群精华。
-        Args:
-            message_id(number): 要操作的消息ID。
-            enable(boolean): 是否设置为群精华，False表示取消群精华。
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True。
-        """
-        if need_auth:
-            if error := await perm_manager.llm_perm_block(
-                event, perm_key="essence", bot_perm=PermLevel.ADMIN
-            ):
-                return error
-        return await self.normal.set_essence_msg(
-            event, enable=enable, message_id=message_id
+        missing_target_msgs = {
+            "ban": "未指定要禁言的用户",
+            "set_card": "未指定要设置群昵称的用户",
+            "set_title": "未指定要设置头衔的用户",
+            "kick": "未指定要踢出的用户",
+            "block": "未指定要拉黑的用户",
+        }
+        parsed_target_id, err = _parse_int_param(
+            target_id,
+            "target_id",
+            required=True,
+            missing_message=missing_target_msgs[normalized_action],
         )
+        if err:
+            return err
+
+        if normalized_action == "ban":
+            parsed_duration, err = _parse_int_param(
+                duration,
+                "duration",
+                required=False,
+            )
+            if err:
+                return err
+            return await self.normal.set_group_ban(
+                event, ban_time=parsed_duration, target_id=parsed_target_id
+            )
+        if normalized_action == "set_card":
+            if target_card is None:
+                return '未指定要设置的群昵称（如需清除请显式传入空字符串 ""）'
+            return await self.normal.set_group_card(
+                event, target_id=parsed_target_id, target_card=target_card
+            )
+        if normalized_action == "set_title":
+            if special_title is None:
+                return '未指定要设置的专属头衔（如需清除请显式传入空字符串 ""）'
+            return await self.normal.set_group_special_title(
+                event, target_id=parsed_target_id, special_title=special_title
+            )
+        if normalized_action == "kick":
+            return await self.normal.set_group_kick(event, target_id=parsed_target_id)
+        return await self.normal.set_group_block(event, target_id=parsed_target_id)
 
     @filter.llm_tool()
-    async def llm_get_essence_msg_list(
+    async def qq_group_assets(
         self,
         event: AiocqhttpMessageEvent,
-        need_auth: bool = True,
-    ):
-        """
-        查看当前群的群精华消息列表。
-        Args:
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True。
-        """
-        if need_auth:
-            if error := await perm_manager.llm_perm_block(
-                event, perm_key="get_essence_msg_list", bot_perm=PermLevel.ADMIN
-            ):
-                return error
-        return await self.normal.get_essence_msg_list(event)
-
-    @filter.llm_tool()
-    async def llm_set_group_name(
-        self,
-        event: AiocqhttpMessageEvent,
-        group_name: str,
-        need_auth: bool = True,
-    ):
-        """
-        设置当前群的群名称。
-        Args:
-            group_name(string): 要设置的新群名称。
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True。
-        """
-        if need_auth:
-            if error := await perm_manager.llm_perm_block(
-                event, perm_key="set_group_name", bot_perm=PermLevel.ADMIN
-            ):
-                return error
-        return await self.normal.set_group_name(event, group_name)
-
-    @filter.llm_tool()
-    async def llm_set_group_portrait(
-        self,
-        event: AiocqhttpMessageEvent,
-        image_url: str,
-        need_auth: bool = True,
-    ):
-        """
-        设置当前群的群头像。
-        Args:
-            image_url(string): 群头像图片URL或本地图片路径。
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True。
-        """
-        if need_auth:
-            if error := await perm_manager.llm_perm_block(
-                event, perm_key="set_group_portrait", bot_perm=PermLevel.ADMIN
-            ):
-                return error
-        return await self.normal.set_group_portrait(event, image_url=image_url)
-
-    @filter.llm_tool()
-    async def llm_send_group_notice(
-        self,
-        event: AiocqhttpMessageEvent,
-        content: str,
+        action: str,
+        message_id: int | None = None,
+        enable: bool = True,
+        group_name: str = "",
+        content: str = "",
         image_url: str = "",
-        need_auth: bool = True,
-    ):
-        """
-        发布一条群公告。
-        Args:
-            content(string): 群公告正文。
-            image_url(string): 可选的公告图片URL或本地图片路径。
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True。
-        """
-        if need_auth:
-            if error := await perm_manager.llm_perm_block(
-                event, perm_key="send_group_notice", bot_perm=PermLevel.ADMIN
-            ):
-                return error
-        return await self.notice.send_group_notice(
-            event, content=content, image_url=image_url
-        )
-
-    @filter.llm_tool()
-    async def llm_get_group_notice(
-        self,
-        event: AiocqhttpMessageEvent,
-        need_auth: bool = True,
-    ):
-        """
-        查看当前群的群公告。
-        Args:
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True。
-        """
-        if need_auth:
-            if error := await perm_manager.llm_perm_block(
-                event, perm_key="get_group_notice", bot_perm=PermLevel.MEMBER
-            ):
-                return error
-        return await self.notice.get_group_notice(event)
-
-    @filter.llm_tool()
-    async def llm_upload_group_file(
-        self,
-        event: AiocqhttpMessageEvent,
-        path: str,
-        need_auth: bool = True,
-    ):
-        """
-        上传本地文件到当前群的群文件。
-        Args:
-            path(string): 本地文件路径，可包含群文件夹路径。
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True。
-        """
-        if need_auth:
-            if error := await perm_manager.llm_perm_block(
-                event, perm_key="upload_group_file", bot_perm=PermLevel.MEMBER
-            ):
-                return error
-        return await self.file.upload_group_file(event, path)
-
-    @filter.llm_tool()
-    async def llm_delete_group_file(
-        self,
-        event: AiocqhttpMessageEvent,
-        path: str,
-        need_auth: bool = True,
-    ):
-        """
-        删除当前群的群文件或群文件夹。
-        Args:
-            path(string): 群文件名、文件夹名或文件夹/文件名。
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True。
-        """
-        if need_auth:
-            if error := await perm_manager.llm_perm_block(
-                event, perm_key="delete_group_file", bot_perm=PermLevel.ADMIN
-            ):
-                return error
-        return await self.file.delete_group_file(event, path)
-
-    @filter.llm_tool()
-    async def llm_view_group_file(
-        self,
-        event: AiocqhttpMessageEvent,
         path: str = "",
         need_auth: bool = True,
     ):
         """
-        查看当前群的群文件或群文件夹。
+        QQ群资料、精华消息、群公告与群文件管理工具。仅适用于QQ群聊。
         Args:
-            path(string): 可选的文件名、文件夹名或文件夹/文件名，留空查看根目录。
-            need_auth(boolean): 是否要进行鉴权，机器人自行发起操作则填False, 当前用户要发起操作则填True。
+            action(string): 操作类型，可选值：set_essence（设精/取消精华，需 message_id 与 enable）、list_essence（查看群精华列表）、set_group_name（修改群名，需 group_name）、set_group_portrait（修改群头像，需 image_url）、send_notice（发布群公告，需 content，可选 image_url）、get_notice（查看群公告）、upload_file（上传群文件，需 path）、delete_file（删除群文件或文件夹，需 path）、view_file（查看群文件或目录，可选 path，留空查根目录）。
+            message_id(number): 要操作的消息ID，仅 set_essence 使用。
+            enable(boolean): 是否设为群精华，仅 set_essence 使用，False 表示取消群精华，默认 True。
+            group_name(string): 要设置的新群名称，仅 set_group_name 使用。
+            content(string): 群公告正文，仅 send_notice 使用。
+            image_url(string): 图片URL或本地图片路径，用于 set_group_portrait（必填）或 send_notice（可选）。
+            path(string): 文件/文件夹路径，用于 upload_file（必填）、delete_file（必填）或 view_file（可选，留空查根目录）。
+            need_auth(boolean): 是否进行鉴权，机器人自行发起操作填 False，当前用户发起操作填 True。
         """
-        if need_auth:
+        normalized_action = (action or "").strip().lower()
+        spec = _ASSETS_ACTION_SPECS.get(normalized_action)
+        if spec is None:
+            supported = ", ".join(_ASSETS_ACTION_SPECS)
+            return f"不支持的操作 action: {action!r}，可选值：{supported}"
+
+        perm_key, bot_perm = spec
+        if _coerce_bool_param(need_auth, default=True):
             if error := await perm_manager.llm_perm_block(
-                event, perm_key="view_group_file", bot_perm=PermLevel.MEMBER
+                event,
+                perm_key=perm_key,
+                bot_perm=bot_perm,
             ):
                 return error
+
+        if normalized_action == "set_essence":
+            parsed_message_id, err = _parse_int_param(
+                message_id,
+                "message_id",
+                required=True,
+                missing_message="未指定要设为精华的消息ID",
+            )
+            if err:
+                return err
+            return await self.normal.set_essence_msg(
+                event,
+                enable=_coerce_bool_param(enable, default=True),
+                message_id=parsed_message_id,
+            )
+        if normalized_action == "list_essence":
+            return await self.normal.get_essence_msg_list(event)
+        if normalized_action == "set_group_name":
+            return await self.normal.set_group_name(event, group_name)
+        if normalized_action == "set_group_portrait":
+            return await self.normal.set_group_portrait(event, image_url=image_url)
+        if normalized_action == "send_notice":
+            if not content:
+                return "未指定群公告内容"
+            return await self.notice.send_group_notice(
+                event, content=content, image_url=image_url
+            )
+        if normalized_action == "get_notice":
+            return await self.notice.get_group_notice(event)
+        if normalized_action == "upload_file":
+            if not path:
+                return "路径未包含文件名，无法上传"
+            return await self.file.upload_group_file(event, path)
+        if normalized_action == "delete_file":
+            if not path:
+                return "请指定要删除的文件夹或文件"
+            return await self.file.delete_group_file(event, path)
         return await self.file.view_group_file(event, path)
